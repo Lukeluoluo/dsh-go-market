@@ -105,7 +105,7 @@ jobs:
             // Several independently checked upgrade PRs may race to merge. A strict
             // branch rule requires updating the remaining branches, then rechecking
             // their NEW head; never reuse the status from before the update.
-            if(pr.mergeable_state==='behind') {
+            const mergeAfterUpdate=async()=>{
               await github.rest.pulls.updateBranch({...context.repo,pull_number:pr.number,expected_head_sha:pr.head.sha});
               let updated=false;
               for(let i=0;i<10;i++) {
@@ -115,6 +115,24 @@ jobs:
               }
               if(!updated) throw new Error('Branch update pending; rerun this check');
               await github.rest.actions.createWorkflowDispatch({...context.repo,workflow_id:'check.yml',ref:'main',inputs:{pr:String(pr.number)}});
+            };
+            if(pr.mergeable_state==='behind') {
+              await mergeAfterUpdate();
               return;
             }
-            await github.graphql(`mutation($id:ID!){enablePullRequestAutoMerge(input:{pullRequestId:$id,mergeMethod:SQUASH}){pullRequest{id}}}`,{id:r.pullRequest.id});
+            try {
+              await github.graphql(`mutation($id:ID!){enablePullRequestAutoMerge(input:{pullRequestId:$id,mergeMethod:SQUASH}){pullRequest{id}}}`,{id:r.pullRequest.id});
+            } catch(e) {
+              // catalog 结束时 market/catalog 已是 success，PR 多半已是 clean 或 unstable（即已可合并），
+              // GitHub 不允许对这类 PR 再开启 auto-merge（UNPROCESSABLE "Pull request is in clean/unstable status"）。
+              // 此时直接 squash 合并，等价于 auto-merge 在 required check 通过后立刻合并。
+              if(!/in (?:clean|unstable) status/i.test(String(e?.message))) throw e;
+              try {
+                const merged=await github.rest.pulls.merge({...context.repo,pull_number:pr.number,merge_method:'squash',sha:pr.head.sha});
+                if(!merged.data.merged) throw new Error('Direct merge not performed: '+(merged.data.message||'unknown'));
+              } catch(m) {
+                // 405/409 = 并发合并/推送让 main 或 head 变了；和 behind 一样更新分支后重查新 head。
+                if(m?.status!==405&&m?.status!==409) throw m;
+                await mergeAfterUpdate();
+              }
+            }
