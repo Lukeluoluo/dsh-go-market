@@ -31,7 +31,9 @@ jobs:
             const n=context.payload.pull_request?.number || Number(context.payload.inputs?.pr);
             if(!Number.isSafeInteger(n)||n<1) throw new Error('Invalid PR number');
             const {data:pr}=await github.rest.pulls.get({...context.repo,pull_number:n});
-            if(pr.state!=='open'||pr.base.ref!=='main'||pr.base.repo.full_name!==context.repo.owner+'/'+context.repo.repo) throw new Error('Expected an open PR to main');
+            // auto-merge 可能在更早排队的运行里已经合并这条 PR；此时安静跳过，不制造红灯。
+            if(pr.state!=='open'){core.info('PR #'+pr.number+' already closed/merged; nothing to do');return;}
+            if(pr.base.ref!=='main'||pr.base.repo.full_name!==context.repo.owner+'/'+context.repo.repo) throw new Error('Expected an open PR to main');
             core.setOutput('pr',String(n));core.setOutput('head',pr.head.sha);core.setOutput('base',pr.base.sha);
       # Only trusted base scripts/dependencies run with a token. Never checkout PR code.
       - uses: actions/checkout@v4
@@ -133,6 +135,8 @@ jobs:
               } catch(m) {
                 // 405/409 = 并发合并/推送让 main 或 head 变了；和 behind 一样更新分支后重查新 head。
                 if(m?.status!==405&&m?.status!==409) throw m;
+                const again=(await github.rest.pulls.get({...context.repo,pull_number:pr.number})).data;
+                if(again.state!=='open'){core.info('Already merged while checking; nothing to do');return;}
                 await mergeAfterUpdate();
               }
             }
